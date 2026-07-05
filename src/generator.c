@@ -1,5 +1,5 @@
 /**
- * @file agg_generator.c
+ * @file generator.c
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -16,70 +16,9 @@
 #include "htap_core.h"
 #include "cpu_mapping.h"
 #include "genzipf.h"
-#include "agg_generator.h"
-
-#define FIELD_SEED_GROUP 0x9e3779b9u
-#define FIELD_SEED_AMOUNT 0x85ebca6bu
-#define FIELD_SEED_QUANTITY 0xc2b2ae35u
-#define FIELD_SEED_SCORE 0x27d4eb2fu
-#define FIELD_SEED_PAYLOAD 0x165667b1u
-
-static uint32_t
-mix_seed(unsigned base, unsigned tag)
-{
-    return base ^ (tag * 2654435761u);
-}
-
-static uint32_t
-hash32(uint32_t x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-
-/** Per-row, per-field deterministic RNG (parallel-safe). */
-static uint32_t
-row_rand_u32(const agg_dataset_params_t *params, unsigned field_tag,
-             uint64_t row_index)
-{
-    uint32_t s = mix_seed(params->seed + (unsigned)row_index, field_tag);
-
-    s = hash32(s ^ (uint32_t)row_index);
-    s = hash32(s ^ (uint32_t)(row_index >> 32));
-    return s;
-}
-
-static int32_t
-row_group_key(const agg_dataset_params_t *params, uint64_t row_index)
-{
-    uint32_t r = row_rand_u32(params, FIELD_SEED_GROUP, row_index);
-    return (int32_t)(1 + (r % (uint32_t)params->num_groups));
-}
-
-static int64_t
-row_amount(const agg_dataset_params_t *params, uint64_t row_index)
-{
-    uint32_t r = row_rand_u32(params, FIELD_SEED_AMOUNT, row_index);
-    return (int64_t)(r % (uint32_t)params->amount_mod);
-}
-
-static int64_t
-row_quantity(const agg_dataset_params_t *params, uint64_t row_index)
-{
-    uint32_t r = row_rand_u32(params, FIELD_SEED_QUANTITY, row_index);
-    return (int64_t)(r % (uint32_t)params->quantity_mod);
-}
-
-static double
-row_score(const agg_dataset_params_t *params, uint64_t row_index)
-{
-    uint32_t r = row_rand_u32(params, FIELD_SEED_SCORE, row_index);
-    return (double)r / 4294967296.0;
-}
+#include "row_gen.h"
+#include "generator.h"
+#include "txn.h"
 
 static uint64_t
 hash_u64(uint64_t x)
@@ -100,8 +39,21 @@ hash_double(double d)
     return hash_u64(u);
 }
 
+uint64_t
+row_map_max_slots(uint64_t num_tuples)
+{
+    uint64_t extra;
+
+    if (num_tuples == 0)
+        return 0;
+    extra = (uint64_t)((double)num_tuples * HTAP_ROW_MAP_MAX_RATIO);
+    if (extra < (uint64_t)HTAP_ROW_MAP_MIN_SLOTS)
+        extra = (uint64_t)HTAP_ROW_MAP_MIN_SLOTS;
+    return num_tuples + extra;
+}
+
 int
-agg_validate_params(const agg_dataset_params_t *params)
+validate_params(const dataset_params_t *params)
 {
     if (!params)
         return -1;
@@ -115,80 +67,47 @@ agg_validate_params(const agg_dataset_params_t *params)
         return -1;
     if (params->amount_mod <= 0 || params->quantity_mod <= 0)
         return -1;
+    if (params->map_max != 0 && params->map_max < params->num_tuples)
+        return -1;
     return 0;
 }
 
-static void
-fill_payload(agg_row_t *row, const agg_dataset_params_t *params,
-             uint64_t row_index)
-{
-    size_t off;
-
-    for (off = 0; off < sizeof(row->payload); off++) {
-        uint32_t r = row_rand_u32(params, FIELD_SEED_PAYLOAD,
-                                  row_index * sizeof(row->payload) + off);
-        row->payload[off] = (uint8_t)(r & 0xff);
-    }
-}
-
-static void
-fill_measures(agg_row_t *row, const agg_dataset_params_t *params,
-              uint64_t row_index)
-{
-    row->amount = row_amount(params, row_index);
-    row->quantity = row_quantity(params, row_index);
-    row->score = row_score(params, row_index);
-    fill_payload(row, params, row_index);
-}
-
-static void
-fill_row_uniform(agg_row_t *row, const agg_dataset_params_t *params,
-                 uint64_t row_index)
-{
-    row->group_key = row_group_key(params, row_index);
-    row->_pad = 0;
-    row->amount = row_amount(params, row_index);
-    row->quantity = row_quantity(params, row_index);
-    row->score = row_score(params, row_index);
-    fill_payload(row, params, row_index);
-}
-
-struct agg_fill_arg {
-    agg_row_t *rows;
+struct fill_arg {
+    row_t *rows;
     uint64_t start;
     uint64_t count;
-    const agg_dataset_params_t *params;
+    const dataset_params_t *params;
     int measures_only;
 };
 
 static void *
-agg_fill_thread(void *arg)
+fill_thread(void *arg)
 {
-    struct agg_fill_arg *a = (struct agg_fill_arg *)arg;
+    struct fill_arg *a = (struct fill_arg *)arg;
     uint64_t i;
 
     if (a->measures_only) {
         for (i = 0; i < a->count; i++) {
-            agg_row_t *row = &a->rows[a->start + i];
+            row_t *row = &a->rows[a->start + i];
             row->_pad = 0;
-            fill_measures(row, a->params, a->start + i);
+            row_fill_measures(row, a->params, a->start + i);
         }
     } else {
         for (i = 0; i < a->count; i++)
-            fill_row_uniform(&a->rows[a->start + i], a->params, a->start + i);
+            row_fill_uniform(&a->rows[a->start + i], a->params, a->start + i);
     }
 
     return NULL;
 }
 
 static int
-parallel_fill(agg_relation_t *relation, const agg_dataset_params_t *params,
+parallel_fill(relation_t *relation, const dataset_params_t *params,
               int measures_only)
 {
     uint32_t nthreads = params->nthreads;
     uint64_t num_tuples = relation->num_tuples;
     pthread_t *tid;
-    struct agg_fill_arg *args;
+    struct fill_arg *args;
     pthread_attr_t attr;
     cpu_set_t set;
     uint64_t offset = 0;
@@ -198,18 +117,18 @@ parallel_fill(agg_relation_t *relation, const agg_dataset_params_t *params,
     if (nthreads > 1 && num_tuples < (uint64_t)nthreads)
         nthreads = (uint32_t)num_tuples;
     if (nthreads <= 1) {
-        struct agg_fill_arg a;
+        struct fill_arg a;
         a.rows = relation->rows;
         a.start = 0;
         a.count = num_tuples;
         a.params = params;
         a.measures_only = measures_only;
-        agg_fill_thread(&a);
+        fill_thread(&a);
         return 0;
     }
 
     tid = (pthread_t *)malloc(nthreads * sizeof(pthread_t));
-    args = (struct agg_fill_arg *)malloc(nthreads * sizeof(*args));
+    args = (struct fill_arg *)malloc(nthreads * sizeof(*args));
     if (!tid || !args) {
         free(tid);
         free(args);
@@ -234,7 +153,7 @@ parallel_fill(agg_relation_t *relation, const agg_dataset_params_t *params,
         CPU_SET(get_cpu_id((int)i), &set);
         pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &set);
 
-        rv = pthread_create(&tid[i], &attr, agg_fill_thread, &args[i]);
+        rv = pthread_create(&tid[i], &attr, fill_thread, &args[i]);
         if (rv) {
             uint32_t j;
             for (j = 0; j < i; j++)
@@ -256,35 +175,57 @@ parallel_fill(agg_relation_t *relation, const agg_dataset_params_t *params,
 }
 
 int
-agg_create_dataset(agg_relation_t *relation,
-                   const agg_dataset_params_t *params)
+dataset_prepare_mmap(relation_t *relation,
+                         const dataset_params_t *params)
 {
-    agg_dataset_params_t local;
-    size_t bytes;
-    int32_t *zipf_keys = NULL;
-    uint64_t i;
+    dataset_params_t local;
 
     if (!relation || !params)
         return -1;
 
+    memset(relation, 0, sizeof(*relation));
+
     local = *params;
     if (local.amount_mod <= 0)
-        local.amount_mod = HTAP_AGG_DEFAULT_AMOUNT_MOD;
+        local.amount_mod = HTAP_DEFAULT_AMOUNT_MOD;
     if (local.quantity_mod <= 0)
-        local.quantity_mod = HTAP_AGG_DEFAULT_QUANTITY_MOD;
+        local.quantity_mod = HTAP_DEFAULT_QUANTITY_MOD;
 
-    if (agg_validate_params(&local) != 0)
+    if (validate_params(&local) != 0)
         return -1;
-
-    seed_generator(local.seed);
 
     relation->num_tuples = local.num_tuples;
     relation->num_groups = local.num_groups;
+    relation->capacity = local.num_tuples;
+    relation->map_max =
+        local.map_max ? local.map_max : local.num_tuples;
+    relation_next_row_id_store(relation, local.num_tuples);
 
-    bytes = (size_t)local.num_tuples * sizeof(agg_row_t) + RELATION_PADDING;
-    relation->rows = (agg_row_t *)htap_alloc_aligned(bytes);
-    if (!relation->rows)
+    return htap_row_store_create(&relation->rows, &relation->map_bytes,
+                                 relation->map_max, relation->capacity);
+}
+
+int
+dataset_fill_rows(relation_t *relation,
+                      const dataset_params_t *params)
+{
+    dataset_params_t local;
+    int32_t *zipf_keys = NULL;
+    uint64_t i;
+
+    if (!relation || !params || !relation->rows)
         return -1;
+
+    local = *params;
+    if (local.amount_mod <= 0)
+        local.amount_mod = HTAP_DEFAULT_AMOUNT_MOD;
+    if (local.quantity_mod <= 0)
+        local.quantity_mod = HTAP_DEFAULT_QUANTITY_MOD;
+
+    if (validate_params(&local) != 0)
+        return -1;
+
+    seed_generator(local.seed);
 
     if (local.zipf_skew > 0.0) {
         if (local.num_groups > (uint64_t)UINT32_MAX)
@@ -292,16 +233,13 @@ agg_create_dataset(agg_relation_t *relation,
 
         zipf_keys =
             (int32_t *)malloc((size_t)local.num_tuples * sizeof(int32_t));
-        if (!zipf_keys) {
-            agg_delete_relation(relation);
+        if (!zipf_keys)
             return -1;
-        }
 
         if (gen_zipf_i32((unsigned)local.num_tuples,
                          (unsigned)local.num_groups, local.zipf_skew,
                          zipf_keys) != 0) {
             free(zipf_keys);
-            agg_delete_relation(relation);
             return -1;
         }
 
@@ -311,34 +249,42 @@ agg_create_dataset(agg_relation_t *relation,
         }
         free(zipf_keys);
 
-        if (parallel_fill(relation, &local, 1) != 0) {
-            agg_delete_relation(relation);
+        if (parallel_fill(relation, &local, 1) != 0)
             return -1;
-        }
     } else {
-        if (parallel_fill(relation, &local, 0) != 0) {
-            agg_delete_relation(relation);
+        if (parallel_fill(relation, &local, 0) != 0)
             return -1;
-        }
     }
 
     return 0;
 }
 
+int
+create_dataset(relation_t *relation,
+                   const dataset_params_t *params)
+{
+    if (dataset_prepare_mmap(relation, params) != 0)
+        return -1;
+    if (dataset_fill_rows(relation, params) != 0) {
+        delete_relation(relation);
+        return -1;
+    }
+    return 0;
+}
+
 void
-agg_delete_relation(agg_relation_t *relation)
+delete_relation(relation_t *relation)
 {
     if (!relation)
         return;
-    free(relation->rows);
-    relation->rows = NULL;
-    relation->num_tuples = 0;
-    relation->num_groups = 0;
+    relation_fini_txn(relation);
+    htap_row_store_destroy(relation->rows, relation->map_bytes);
+    memset(relation, 0, sizeof(*relation));
 }
 
 int
-agg_reference_aggregate(const agg_relation_t *relation,
-                      agg_group_result_t *results)
+reference_aggregate(const relation_t *relation,
+                        group_result_t *results)
 {
     uint64_t g;
     uint64_t i;
@@ -346,11 +292,14 @@ agg_reference_aggregate(const agg_relation_t *relation,
     if (!relation || !relation->rows || !results)
         return -1;
 
+    if (relation->txn_state)
+        return aggregate_visible(relation, results);
+
     memset(results, 0,
-           (size_t)relation->num_groups * sizeof(agg_group_result_t));
+           (size_t)relation->num_groups * sizeof(group_result_t));
 
     for (i = 0; i < relation->num_tuples; i++) {
-        const agg_row_t *row = &relation->rows[i];
+        const row_t *row = &relation->rows[i];
         int32_t key = row->group_key;
 
         if (key < 1 || (uint64_t)key > relation->num_groups)
@@ -375,7 +324,7 @@ agg_reference_aggregate(const agg_relation_t *relation,
 }
 
 int
-agg_checksum_from_results(const agg_group_result_t *results, uint64_t num_groups,
+checksum_from_results(const group_result_t *results, uint64_t num_groups,
                           uint64_t *out)
 {
     uint64_t h = 0;
@@ -396,24 +345,24 @@ agg_checksum_from_results(const agg_group_result_t *results, uint64_t num_groups
 }
 
 int
-agg_compute_checksum(const agg_relation_t *relation, uint64_t *out)
+compute_checksum(const relation_t *relation, uint64_t *out)
 {
-    agg_group_result_t *results;
+    group_result_t *results;
 
     if (!relation || !out)
         return -1;
 
-    results = (agg_group_result_t *)calloc(
-        (size_t)relation->num_groups, sizeof(agg_group_result_t));
+    results = (group_result_t *)calloc(
+        (size_t)relation->num_groups, sizeof(group_result_t));
     if (!results)
         return -1;
 
-    if (agg_reference_aggregate(relation, results) != 0) {
+    if (reference_aggregate(relation, results) != 0) {
         free(results);
         return -1;
     }
 
-    if (agg_checksum_from_results(results, relation->num_groups, out) != 0) {
+    if (checksum_from_results(results, relation->num_groups, out) != 0) {
         free(results);
         return -1;
     }
